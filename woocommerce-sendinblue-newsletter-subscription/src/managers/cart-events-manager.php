@@ -39,6 +39,11 @@ class CartEventsManagers
     const CART_RECOVERY_SESSION_KEY   = 'sib_cart_recovered';
     const CART_RECOVERY_TOKEN_SESSION = 'sib_cart_recovery_token';
 
+    // Applied by Brevo only when the event creates the contact; the customer sync sets the real status after an order.
+    const AUTOMATION_EVENT_SUBSCRIPTIONS = array(
+        'email' => array( 'status' => 'blocklisted' ),
+    );
+
     private $automation_manager;
 
     private $api_manager;
@@ -552,9 +557,10 @@ class CartEventsManagers
 
         $data['items'] = array();
         $data_track = array(
-            'email'     => $email,
-            'event'     => '',
-            'eventdata' => array(
+            'email'            => $email,
+            'subscriptions'    => self::AUTOMATION_EVENT_SUBSCRIPTIONS,
+            'event'            => '',
+            'eventdata'        => array(
                 'id'   => 'cart:' . $cart_id,
                 'data' => $data,
             ),
@@ -681,9 +687,10 @@ class CartEventsManagers
         }
 
         $data_track = array(
-            'email'     => $email,
-            'event'     => '',
-            'eventdata' => array(
+            'email'            => $email,
+            'subscriptions'    => self::AUTOMATION_EVENT_SUBSCRIPTIONS,
+            'event'            => '',
+            'eventdata'        => array(
                 'id'   => 'cart:' . $cart_id,
                 'data' => $data,
             ),
@@ -823,9 +830,10 @@ class CartEventsManagers
         }
 
         $data_track = array(
-            'email'     => $email,
-            'event'     => 'order_completed',
-            'eventdata' => array(
+            'email'            => $email,
+            'subscriptions'    => self::AUTOMATION_EVENT_SUBSCRIPTIONS,
+            'event'            => 'order_completed',
+            'eventdata'        => array(
                 'id'   => 'cart:' . $cart_id,
                 'data' => $data,
             ),

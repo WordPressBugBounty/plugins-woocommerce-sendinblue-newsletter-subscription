@@ -171,6 +171,9 @@ Brevo can turn on temporary diagnostic logging for your store remotely. Only wit
 
 == Changelog ==
 
+= 4.0.64 =
+* Contacts created in Brevo from cart and order events are no longer subscribed to email by default. They are subscribed only when the shopper opts in.
+
 = 4.0.63 =
 * New: Dynamic cart URLs in cart events. Cart events sent to Brevo now include a cart URL that restores the customer's cart on any browser or device.
 
