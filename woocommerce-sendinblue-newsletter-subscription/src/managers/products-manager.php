@@ -196,8 +196,10 @@ class ProductsManager
         $data['type'] = $product->get_type();
         $data['stock_quantity'] = $product->get_stock_quantity();
         $data['permalink'] = is_string($product->get_permalink()) ? $product->get_permalink() : "" ;
-        $data['date_created'] = $product->get_date_created() !== null ? $product->get_date_created()->date(DATE_ATOM) : null;
-        $data['date_modified'] = $product->get_date_modified() !== null ? $product->get_date_modified()->date(DATE_ATOM) : null;
+        $date_created = $product->get_date_created();
+        $data['date_created'] = $date_created instanceof \WC_DateTime ? $date_created->date(DATE_ATOM) : null;
+        $date_modified = $product->get_date_modified();
+        $data['date_modified'] = $date_modified instanceof \WC_DateTime ? $date_modified->date(DATE_ATOM) : null;
 
         if (!empty($data['category_ids'])) {
             $data['categories'] = [];

@@ -176,6 +176,26 @@ class LoggingManager
         return self::$instance;
     }
 
+    /**
+     * Forget the shared instance, so the next instance() call reads the
+     * enabled flag and the directory again.
+     *
+     * Both are per-site on multisite. Call it after switch_to_blog() in code
+     * that loops over sites (the network uninstall), or every site's records
+     * land in whichever site created the instance first.
+     *
+     * The error handler stays installed: it reads instance() on every call,
+     * so it follows the reset. Do not reset with notes buffered: the old
+     * instance flushes them at shutdown, in whatever site is current then.
+     * The uninstall path buffers none (info()/log() write straight away).
+     *
+     * @return void
+     */
+    public static function reset_instance()
+    {
+        self::$instance = null;
+    }
+
     /** Guard against double registration across instance() calls. */
     private static $error_handler_installed = false;
 

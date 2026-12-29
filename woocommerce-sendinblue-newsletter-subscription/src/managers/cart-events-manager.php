@@ -537,17 +537,86 @@ class CartEventsManagers
         return is_string($email) ? $email : '';
     }
 
+    /**
+     * Per-visitor cart id. The WooCommerce session cookie's name is
+     * "wp_woocommerce_session_" + a hash of the site URL, so it is the same for
+     * every visitor of a store; the visitor is identified by the customer id
+     * at the start of the cookie's value: "customer_id|expiry|expiring|hash"
+     * (older WooCommerce versions use "||" as the separator).
+     *
+     * The cookie is read first so every event of one visit keeps the id it
+     * started with, even if the customer logs in or registers at checkout.
+     * The live session covers the first request, before the cookie is sent.
+     */
     public function get_wc_cart_id()
     {
         $cookie_id = 'wp_woocommerce_session_';
-        $cart_id   = '';
         foreach ($_COOKIE as $key => $val) {
-            if (false !== strpos($key, $cookie_id)) {
-                $cart_id = $key;
+            if (false !== strpos($key, $cookie_id) && is_string($val)) {
+                // Splitting on '|' reads both separators: the id is always first.
+                $parts = explode('|', wp_unslash($val));
+                $cart_id = self::sanitize_cart_id($parts[0]);
+                if ('' !== $cart_id) {
+                    return $cart_id;
+                }
             }
         }
 
-        return $cart_id;
+        if (!function_exists('WC') || !is_object(WC()) || !isset(WC()->session) || !is_object(WC()->session)) {
+            return '';
+        }
+
+        // get_customer_id() already holds the id the cookie is about to carry;
+        // get_customer_unique_id() stays empty until the cookie has been sent.
+        if (method_exists(WC()->session, 'get_customer_id')) {
+            return self::sanitize_cart_id(WC()->session->get_customer_id());
+        }
+
+        if (method_exists(WC()->session, 'get_customer_unique_id')) {
+            return self::sanitize_cart_id(WC()->session->get_customer_unique_id());
+        }
+
+        return '';
+    }
+
+    private static function sanitize_cart_id($cart_id)
+    {
+        return preg_replace('/[^A-Za-z0-9_-]/', '', (string) $cart_id);
+    }
+
+    /**
+     * Orders placed on 4.0.62 or 4.0.63 stored the cookie name as their cart
+     * id (L3I-147663, L3I-150307). That value is shared by every visitor of
+     * the store, so it is ignored rather than sent with the order event.
+     */
+    /**
+     * Cart id for an order event. Without a usable stored id the live session
+     * is only read in the customer's own request: when staff change the order
+     * status from the admin, the cookie is the employee's, not the buyer's.
+     */
+    private function resolve_order_cart_id($stored_cart_id)
+    {
+        $stored_cart_id = self::usable_stored_cart_id($stored_cart_id);
+        if ('' !== $stored_cart_id) {
+            return $stored_cart_id;
+        }
+        if (function_exists('current_user_can') && current_user_can('manage_woocommerce')) {
+            return '';
+        }
+
+        return $this->get_wc_cart_id();
+    }
+
+    private static function usable_stored_cart_id($stored_cart_id)
+    {
+        if (!is_string($stored_cart_id) || '' === $stored_cart_id) {
+            return '';
+        }
+        if (0 === strpos($stored_cart_id, 'wp_woocommerce_session_')) {
+            return '';
+        }
+
+        return $stored_cart_id;
     }
 
     public function get_tracking_data_cart_deleted($cart_id)
@@ -707,8 +776,7 @@ class CartEventsManagers
         // Prefer the cart id and email captured in the checkout request: when
         // the event is sent from a gateway webhook or the admin, the customer's
         // cookies are not available and the event would not close out the cart.
-        $stored_cart_id = $order->get_meta(self::ORDER_CART_ID_META);
-        $cart_id = !empty($stored_cart_id) ? $stored_cart_id : $this->get_wc_cart_id();
+        $cart_id = $this->resolve_order_cart_id($order->get_meta(self::ORDER_CART_ID_META));
 
         $stored_email = $order->get_meta(self::ORDER_TRACKING_EMAIL_META);
         $email = !empty($stored_email) ? $stored_email : $this->resolve_tracking_email($order);

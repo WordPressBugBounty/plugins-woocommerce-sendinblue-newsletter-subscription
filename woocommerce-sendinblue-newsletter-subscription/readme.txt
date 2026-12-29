@@ -2,7 +2,7 @@
 Contributors: neeraj_slit
 Tags: email marketing, marketing automation, newsletter, SMS, WooCommerce
 Requires at least: 4.3.1
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 5.6
 Stable tag: trunk
 License: GNU General Public License v2.0 or later
@@ -170,6 +170,14 @@ Brevo can turn on temporary diagnostic logging for your store remotely. Only wit
 4. You can access your settings by clicking on “Settings” at the top right of the screen.
 
 == Changelog ==
+
+= 4.0.65 =
+* Plugin made compatible with WordPress v7.2 and WooCommerce v11.2
+* Fixed an issue where digital orders (virtual and downloadable products) were not synced to Brevo when the subscribe event was "Order created". The customer and their newsletter opt-in are now synced when the order is completed after payment.
+* Additional order, customer and store fields added for Brevo email templates
+* Fixed an issue where cart and order events used the same cart ID for all visitors of a store.
+* Fixed an error on product pages built with page builders such as Divi.
+* Fixed an issue where deleting the plugin on a WordPress multisite did not clean up every site.
 
 = 4.0.64 =
 * Contacts created in Brevo from cart and order events are no longer subscribed to email by default. They are subscribed only when the shopper opts in.

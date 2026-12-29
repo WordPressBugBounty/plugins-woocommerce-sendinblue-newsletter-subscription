@@ -39,6 +39,7 @@ class ApiManager
     public const EVENT_TYPE_NOTE = "note";
     public const EVENT_GROUP_SIB = "sib";
     public const EVENT_GROUP_WOOCOMERCE = "woo";
+    public const EMAIL_PARAMS_VERSION = 1;
     public const FILE_UPLOADS_PATH = '/woocommerce-sendinblue-newsletter-subscription/uploads/';
 
     public function add_hooks()
@@ -57,6 +58,11 @@ class ApiManager
         add_action('woocommerce_order_status_changed', array($cart_events_manager, 'on_order_status_changed'), 9, 4);
         add_action('woocommerce_thankyou', array($cart_events_manager, 'ws_checkout_completed'));
         add_action('woocommerce_order_status_changed', array($this, 'on_order_status_changed' ), 10, 3);
+        // L3I-151664: digital orders (all items virtual + downloadable) are moved
+        // pending -> completed by payment_complete(), skipping on-hold/processing,
+        // so the "Order created" (event 1) sync above never fires for them. Sync
+        // them on that direct jump to completed. Physical orders stay untouched.
+        add_action('woocommerce_order_status_changed', array($this, 'on_digital_order_completed'), 10, 3);
         add_action('woocommerce_order_status_refunded', array($this, 'on_order_status_refunded'), 10, 1);
         add_action('woocommerce_order_note_added', array($this, 'on_new_customer_note'), 10, 2);
         add_action('woocommerce_created_customer', array($this, 'on_new_customer_creation'), 10, 3);
@@ -1205,21 +1211,7 @@ class ApiManager
             return;
         }
 
-        $opt_in_checked = false;
-        $opt_in_enabled = false;
-
-        $wsOptIn = $order->get_meta('ws_opt_in');
-        $oldPluginOptInValue = $wsOptIn === 'yes' || $wsOptIn === '1';
-        $newPluginOptInValue = $order->get_meta('_wc_other/SendinblueWoocommerce/newsletter_opt_in')
-            ?: $order->get_meta('_wc_order/SendinblueWoocommerce/newsletter_opt_in');
-
-        if (!empty($settings[SendinblueClient::IS_DISPLAY_OPT_IN_ENABLED])) {
-            $opt_in_enabled = true;
-        }
-
-        if ($opt_in_enabled && ($oldPluginOptInValue || $newPluginOptInValue)) {
-            $opt_in_checked = true;
-        }
+        list($opt_in_enabled, $opt_in_checked) = $this->resolve_order_opt_in($order, $settings);
 
         if (!empty($settings[SendinblueClient::IS_SUBSCRIBE_EVENT_ENABLED])
             && $settings[SendinblueClient::IS_SUBSCRIBE_EVENT_ENABLED] == 1
@@ -1258,6 +1250,108 @@ class ApiManager
         ) {
             $this->trigger_event_sms($order, SendinblueClient::SMS_ORDER_SHIPMENT);
         }
+    }
+
+    /**
+     * L3I-151664: digital orders (all items virtual + downloadable) skip
+     * on-hold/processing: payment_complete() moves them pending -> completed (and
+     * cancelled -> completed, when payment arrives after an unpaid order was
+     * auto-cancelled), so the "Order created" (event 1) sync in
+     * on_order_status_changed never fires. Sync them on that direct jump instead.
+     * A digital order that went through on-hold (BACS/cheque/COD) has already
+     * synced there, so it is excluded by the $from check, with no meta guard
+     * needed. Completing an order again later (refunded -> completed, processing
+     * -> completed) has a different $from and is ignored.
+     *
+     * @param int    $id   order id
+     * @param string $from status the order moved from
+     * @param string $to   status the order moved to
+     */
+    public function on_digital_order_completed($id, $from, $to)
+    {
+        if ($to !== 'completed' || !in_array($from, array('pending', 'failed', 'checkout-draft', 'cancelled'), true)) {
+            return;
+        }
+
+        $logger = LoggingManager::instance();
+        $settings = $this->get_settings();
+
+        if (empty($settings)
+            || (int) (isset($settings[SendinblueClient::IS_SUBSCRIBE_EVENT_ENABLED])
+                ? $settings[SendinblueClient::IS_SUBSCRIBE_EVENT_ENABLED] : 0) !== 1) {
+            // Same frequent ticket as on_order_status_changed: "the contact was not
+            // created from this order". Here the reason is the subscribe-event setting.
+            $logger->debug('contact', 'digital-order completion sync skipped: subscribe event is not "order created"', array(
+                'order_id'        => (int) $id,
+                'from'            => $from,
+                'subscribe_event' => isset($settings[SendinblueClient::IS_SUBSCRIBE_EVENT_ENABLED])
+                    ? $settings[SendinblueClient::IS_SUBSCRIBE_EVENT_ENABLED]
+                    : null,
+            ));
+
+            return;
+        }
+
+        $order = $this->wc_get_order($id);
+
+        if (!$order || $this->order_needs_processing($order)) {
+            // physical orders keep the existing path, untouched
+            $logger->debug('contact', 'digital-order completion sync skipped: order needs processing (physical) or not found', array(
+                'order_id' => (int) $id,
+                'from'     => $from,
+            ));
+
+            return;
+        }
+
+        list($opt_in_enabled, $opt_in_checked) = $this->resolve_order_opt_in($order, $settings);
+
+        $logger->info('contact', 'digital order completed: syncing contact at completion', array(
+            'order_id'       => (int) $id,
+            'from'           => $from,
+            'opt_in_enabled' => $opt_in_enabled,
+            'opt_in_checked' => $opt_in_checked,
+        ));
+
+        $this->trigger_event_customer_sync($order, $opt_in_enabled, $opt_in_checked);
+    }
+
+    /**
+     * Resolve the checkout opt-in state from an order's meta, for both classic
+     * (ws_opt_in) and Block (_wc_other|_wc_order/SendinblueWoocommerce/newsletter_opt_in)
+     * checkout. Returns [opt_in_enabled, opt_in_checked]; shared by
+     * on_order_status_changed() and on_digital_order_completed().
+     *
+     * opt_in_enabled  = the store displays an opt-in field (IS_DISPLAY_OPT_IN_ENABLED)
+     * opt_in_checked  = enabled AND the buyer ticked the box on this order
+     */
+    private function resolve_order_opt_in($order, $settings)
+    {
+        $opt_in_enabled = !empty($settings[SendinblueClient::IS_DISPLAY_OPT_IN_ENABLED]);
+
+        $wsOptIn = $order->get_meta('ws_opt_in');
+        $classicOptIn = $wsOptIn === 'yes' || $wsOptIn === '1';
+        $blockOptIn = $order->get_meta('_wc_other/SendinblueWoocommerce/newsletter_opt_in')
+            ?: $order->get_meta('_wc_order/SendinblueWoocommerce/newsletter_opt_in');
+
+        $opt_in_checked = $opt_in_enabled && ($classicOptIn || $blockOptIn);
+
+        return array($opt_in_enabled, $opt_in_checked);
+    }
+
+    /**
+     * WC_Order::needs_processing() with a safe fallback for very old WooCommerce
+     * builds: when it cannot be determined, report true so the order is treated
+     * as physical — on_digital_order_completed() skips it and the existing
+     * order-status path handles it, i.e. behaviour is unchanged.
+     */
+    private function order_needs_processing($order)
+    {
+        if ($order && is_callable(array($order, 'needs_processing'))) {
+            return (bool) $order->needs_processing();
+        }
+
+        return true;
     }
 
     private function trigger_event_customer_sync($data, $opt_in_enabled, $opt_in_checked)
@@ -1570,7 +1664,6 @@ class ApiManager
         $email_plain = "";
 
         $email->user_login = $new_customer_data['user_login'];
-        $email->user_pass = $new_customer_data['user_pass'];
         if ($email->get_content_type() == "text/plain") {
             $email_plain = $email->get_content();
         } else {
@@ -1643,8 +1736,18 @@ class ApiManager
             $reply_to =  $this->get_admin_details()['email']; //Admin email address
             if ($settings[SendinblueClient::IS_NEW_ACCOUNT_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::NEW_ACCOUNT_TEMPLATE_ID])) {
                 $data['USER_LOGIN'] = $new_customer_data['user_login'];
-                $data['USER_PASSWORD'] = $new_customer_data['user_pass'];
-                $this->trigger_event_email_sib($new_customer_data['user_email'], $data, $settings[SendinblueClient::NEW_ACCOUNT_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                $user = get_userdata($customer_id);
+                $params = $this->prepare_params(null, array(
+                    'customer' => array(
+                        'first_name' => $user ? $user->first_name : '',
+                        'email'      => $new_customer_data['user_email'],
+                    ),
+                    'account'  => array(
+                        'username' => $new_customer_data['user_login'],
+                        'url'      => wc_get_page_permalink('myaccount'),
+                    ),
+                ));
+                $this->trigger_event_email_sib($new_customer_data['user_email'], $data, $settings[SendinblueClient::NEW_ACCOUNT_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $params);
             } else {
                 $template = $this->wp_mail_template_new_account($new_customer_data);
                 $subject = WC()->mailer()->emails['WC_Email_Customer_New_Account']->get_subject();
@@ -1695,7 +1798,9 @@ class ApiManager
                 }
                 $order_details["CUSTOMER_NOTE"] = $customer_note;
 
-                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::CUSTOMER_NOTE_TEMPLATE_ID],  self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                $note_text = is_object($customer_note) ? $customer_note->comment_content : $customer_note;
+                $params = $this->prepare_params($order, array('note' => $this->plain_text($note_text)));
+                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::CUSTOMER_NOTE_TEMPLATE_ID],  self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $params);
             } else {
                 $order = $this->wc_get_order($order->get_order_number());
                 $template = $this->wp_mail_template_customer_note($order, $email);
@@ -1721,7 +1826,7 @@ class ApiManager
             $tags = "Completed Order";
             $reply_to =  $this->get_admin_details()['email']; //Admin email address
             if ($settings[SendinblueClient::IS_COMPLETED_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::COMPLETED_ORDER_TEMPLATE_ID])) {
-                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::COMPLETED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::COMPLETED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->prepare_params($this->wc_get_order($order_id)));
             } else {
                 
                 $order = $this->wc_get_order($order_id);
@@ -1746,7 +1851,7 @@ class ApiManager
             if (isset($settings[SendinblueClient::IS_FAILED_ORDER_EMAIL_ENABLED]) && $settings[SendinblueClient::IS_FAILED_ORDER_EMAIL_ENABLED]) {
                 if ($settings[SendinblueClient::IS_FAILED_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::FAILED_ORDER_TEMPLATE_ID])) {
                     $order_details = $this->prepare_order_data($order);
-                    $this->trigger_event_email_sib($admin_email, $order_details, $settings[SendinblueClient::FAILED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                    $this->trigger_event_email_sib($admin_email, $order_details, $settings[SendinblueClient::FAILED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->prepare_params($order));
                 } else {
                     $template = $this->wp_mail_template_order($order, $email);
                     $subject = $email->get_subject();
@@ -1770,7 +1875,7 @@ class ApiManager
             if (isset($settings[SendinblueClient::IS_CANCELLED_ORDER_EMAIL_ENABLED]) && $settings[SendinblueClient::IS_CANCELLED_ORDER_EMAIL_ENABLED]) {
                 if ($settings[SendinblueClient::IS_CANCELLED_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::CANCELLED_ORDER_TEMPLATE_ID])) {
                     $order_details = $this->prepare_order_data($order);
-                    $this->trigger_event_email_sib($admin_email, $order_details, $settings[SendinblueClient::CANCELLED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                    $this->trigger_event_email_sib($admin_email, $order_details, $settings[SendinblueClient::CANCELLED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->prepare_params($order));
                 } else {
                     $template = $this->wp_mail_template_order($order, $email);
                     $subject = $email->get_subject();
@@ -1795,7 +1900,7 @@ class ApiManager
             $tags = "Order On-Hold";
             $reply_to =  $this->get_admin_details()['email']; //Admin email address
             if ($settings[SendinblueClient::IS_ON_HOLD_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::ON_HOLD_ORDER_TEMPLATE_ID])) {
-                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::ON_HOLD_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::ON_HOLD_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->order_params_with($order_id, function ($order) { return $this->payment_instructions_params($order); }));
             } else {
                 $order = $this->wc_get_order($order_id);
                 $template = $this->wp_mail_template_order($order, $email);
@@ -1820,7 +1925,7 @@ class ApiManager
             $tags = "Refunded Order";
             $reply_to =  $this->get_admin_details()['email']; //Admin email address
             if ($settings[SendinblueClient::IS_REFUNDED_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::REFUNDED_ORDER_TEMPLATE_ID])) {
-                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::REFUNDED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::REFUNDED_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->order_params_with($order_id, function ($order) { return $this->refund_params($order); }));
             } else {
                 $order = $this->wc_get_order($order_id);
                 $template = $this->wp_mail_template_order($order, $email);
@@ -1845,7 +1950,7 @@ class ApiManager
             $tags = "Processing Order";
             $reply_to =  $this->get_admin_details()['email']; //Admin email address
             if ($settings[SendinblueClient::IS_PROCESSING_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::PROCESSING_ORDER_TEMPLATE_ID])) {
-                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::PROCESSING_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                $this->trigger_event_email_sib($order_details['BILLING_EMAIL'], $order_details, $settings[SendinblueClient::PROCESSING_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->prepare_params($this->wc_get_order($order_id)));
             } else {
                 $order = $this->wc_get_order($order_id);
                 $template = $this->wp_mail_template_order($order, $email);
@@ -1870,7 +1975,7 @@ class ApiManager
             if (isset($settings[SendinblueClient::IS_NEW_ORDER_EMAIL_ENABLED]) && $settings[SendinblueClient::IS_NEW_ORDER_EMAIL_ENABLED]) {
                 if ($settings[SendinblueClient::IS_NEW_ORDER_TEMPLATE_ENABLED] && !empty($settings[SendinblueClient::NEW_ORDER_TEMPLATE_ID])) {
                     $order_details = $this->prepare_order_data($order);
-                    $this->trigger_event_email_sib($admin_email, $order_details, $settings[SendinblueClient::NEW_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to);
+                    $this->trigger_event_email_sib($admin_email, $order_details, $settings[SendinblueClient::NEW_ORDER_TEMPLATE_ID], self::EVENT_GROUP_SIB, $attachment_path, $tags, $reply_to, $this->prepare_params($order));
                 } else {
                     $template = $this->wp_mail_template_order($order, $email);
                     $subject = $email->get_subject();
@@ -1909,10 +2014,14 @@ class ApiManager
         ];
     }
 
-    private function trigger_event_email_sib($to, $data, $template_id, $event_group, $attachment_path, $tags, $reply_to)
+    private function trigger_event_email_sib($to, $data, $template_id, $event_group, $attachment_path, $tags, $reply_to, $params = null)
     {
         $sender_details = $this->get_admin_details();
         $payload['data'] = $data;
+        if (!empty($params)) {
+            $payload['params'] = $params;
+            $payload['params_version'] = self::EMAIL_PARAMS_VERSION;
+        }
         $payload['template_id'] = $template_id;
         $payload['sender_email'] = $sender_details['email'];
         $payload['sender_name'] = $sender_details['name'];
@@ -2095,6 +2204,187 @@ class ApiManager
         }
 
         return $orders;
+    }
+
+    private function prepare_params($order, $extra = array())
+    {
+        try {
+            $params = $order ? $this->build_email_params($order) : array();
+            $params['store'] = $this->store_params();
+            return array_replace_recursive($params, $extra);
+        } catch (\Throwable $e) {
+            LoggingManager::instance()->log(LoggingManager::LEVEL_ERROR, 'email', 'email params failed', array(
+                'error' => $e->getMessage(),
+            ));
+        }
+        return null;
+    }
+
+    private function build_email_params($order)
+    {
+        $currency = array('currency' => $order->get_currency());
+
+        $line_items = array();
+        foreach ($order->get_items() as $item) {
+            $line_items[] = $this->prepare_line_item_params($order, $item, $currency);
+        }
+
+        $order_params = array(
+            'number'          => (string) $order->get_order_number(),
+            'date'            => wc_format_datetime($order->get_date_created()),
+            'subtotal'        => $this->plain_price($order->get_subtotal(), $currency),
+            'shipping'        => $this->plain_price($order->get_shipping_total(), $currency),
+            'total'           => $this->plain_price($order->get_total(), $currency),
+            'line_items'      => $line_items,
+            'billing_address' => $this->address_lines($order->get_formatted_billing_address()),
+            'shipping_method' => $order->get_shipping_method(),
+            'payment_method'  => $order->get_payment_method_title(),
+        );
+        if ((float) $order->get_discount_total() > 0) {
+            $order_params['discount'] = $this->plain_price($order->get_discount_total(), $currency);
+        }
+        if ((float) $order->get_total_tax() > 0) {
+            $order_params['tax'] = $this->plain_price($order->get_total_tax(), $currency);
+        }
+        if ($order->has_shipping_address()) {
+            $order_params['shipping_address'] = $this->address_lines($order->get_formatted_shipping_address());
+        }
+        if (method_exists($order, 'get_edit_order_url')) {
+            $order_params['admin_url'] = $order->get_edit_order_url();
+        }
+        if ($order->get_customer_id()) {
+            $order_params['view_url'] = $order->get_view_order_url();
+        }
+
+        return array(
+            'order'    => $order_params,
+            'customer' => array(
+                'first_name' => $order->get_billing_first_name(),
+                'last_name'  => $order->get_billing_last_name(),
+                'email'      => $order->get_billing_email(),
+                'phone'      => $order->get_billing_phone(),
+            ),
+        );
+    }
+
+    private function order_params_with($order_id, $extra_builder)
+    {
+        $order = $this->wc_get_order($order_id);
+        $extra = array();
+        try {
+            $extra = call_user_func($extra_builder, $order);
+        } catch (\Throwable $e) {
+            LoggingManager::instance()->log(LoggingManager::LEVEL_ERROR, 'email', 'email params failed', array(
+                'error' => $e->getMessage(),
+            ));
+        }
+        return $this->prepare_params($order, $extra);
+    }
+
+    private function store_params()
+    {
+        $store = array(
+            'name'  => wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES),
+            'url'   => home_url('/'),
+            'email' => $this->get_admin_details()['email'],
+        );
+
+        $countries = WC()->countries;
+        if ($countries && method_exists($countries, 'get_base_address')) {
+            $country = $countries->get_base_country();
+            $country_names = $countries->get_countries();
+            $parts = array(
+                $countries->get_base_address(),
+                $countries->get_base_address_2(),
+                trim($countries->get_base_postcode() . ' ' . $countries->get_base_city()),
+                isset($country_names[$country]) ? $country_names[$country] : $country,
+            );
+            $store['address'] = $this->plain_text(implode(', ', array_filter(array_map('trim', $parts))));
+        }
+
+        return $store;
+    }
+
+    private function refund_params($order)
+    {
+        $refunds = $order->get_refunds();
+        if (empty($refunds)) {
+            return array();
+        }
+        $refund = $refunds[0];
+        return array('refund' => array(
+            'amount' => $this->plain_price($refund->get_amount(), array('currency' => $order->get_currency())),
+            'reason' => $this->plain_text($refund->get_reason()),
+        ));
+    }
+
+    private function payment_instructions_params($order)
+    {
+        $gateways = WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : array();
+        $gateway = isset($gateways[$order->get_payment_method()]) ? $gateways[$order->get_payment_method()] : null;
+        if (!$gateway || empty($gateway->instructions)) {
+            return array();
+        }
+        return array('order' => array('payment_instructions' => $this->plain_text($gateway->instructions)));
+    }
+
+    private function prepare_line_item_params($order, $item, $currency)
+    {
+        $image_url = '';
+        $url = '';
+        $product = $item->get_product();
+        if ($product && $product->get_image_id()) {
+            $image_url = (string) wp_get_attachment_image_url($product->get_image_id(), 'woocommerce_thumbnail');
+        }
+        if ($product && $product->is_visible()) {
+            $url = (string) $product->get_permalink();
+        }
+
+        $name = $item->get_name();
+        $variant = array();
+        if ($product && $product->is_type('variation')) {
+            $parent_name = $product->get_title();
+            $prefix = $parent_name . apply_filters('woocommerce_product_variation_title_attributes_separator', ' - ', $product);
+            if ($parent_name !== '' && strpos($name, $prefix) === 0 && strlen($name) > strlen($prefix)) {
+                $variant[] = substr($name, strlen($prefix));
+                $name = $parent_name;
+            }
+        }
+
+        foreach ($item->get_formatted_meta_data() as $meta) {
+            $variant[] = $this->plain_text($meta->display_key) . ': ' . $this->plain_text($meta->display_value);
+        }
+
+        return array(
+            'name'      => $name,
+            'quantity'  => $item->get_quantity(),
+            'total'     => $this->plain_price($order->get_line_subtotal($item, false), $currency),
+            'image_url' => $image_url,
+            'variant'   => implode(', ', $variant),
+            'url'       => $url,
+        );
+    }
+
+    private function plain_price($amount, $currency)
+    {
+        return $this->plain_text(wc_price($amount, $currency));
+    }
+
+    private function plain_text($html)
+    {
+        return trim(html_entity_decode(wp_strip_all_tags((string) $html), ENT_QUOTES, 'UTF-8'));
+    }
+
+    private function address_lines($formatted_address)
+    {
+        $lines = array();
+        foreach (preg_split('/<br\s*\/?>/i', (string) $formatted_address) as $line) {
+            $line = $this->plain_text($line);
+            if ($line !== '') {
+                $lines[] = $line;
+            }
+        }
+        return $lines;
     }
 
     public function getOrderProductDetails($order)

@@ -6,14 +6,14 @@
  * Author: Brevo
  * Text Domain: woocommerce-sendinblue-newsletter-subscription
  * Domain Path: /languages
- * Version: 4.0.64
+ * Version: 4.0.65
  * Author URI: https://www.brevo.com/?r=wporg
  * Requires at least: 4.3.1
- * Tested up to: 7.1
+ * Tested up to: 7.2
  * Requires PHP: 5.6
  *
  * WC requires at least: 3.1
- * WC tested up to: 6.9.0
+ * WC tested up to: 11.2
  * License: GPLv2 or later
  *
  * @package SendinblueWoocommerce
@@ -48,7 +48,7 @@ define('SENDINBLUE_WC_SETTINGS', 'sendinblue_woocommerce_user_connection_setting
 define('SENDINBLUE_WC_EMAIL_SETTINGS', 'sendinblue_woocommerce_email_options_settings');
 define('SENDINBLUE_WC_VERSION_SENT', 'sendinblue_woocommerce_version_sent');
 define('API_KEY_V3_OPTION_NAME', 'sib_wc_api_key_v3');
-define('SENDINBLUE_WC_PLUGIN_VERSION', '4.0.64');
+define('SENDINBLUE_WC_PLUGIN_VERSION', '4.0.65');
 define('SENDINBLUE_WORDPRESS_SHOP_VERSION', $GLOBALS['wp_version']);
 define('SENDINBLUE_WOOCOMMERCE_UPDATE', 'sendinblue_plugin_update_call_apiv3');
 define('SENDINBLUE_REDIRECT', 'sendinblue_woocommerce_redirect');
@@ -285,6 +285,48 @@ function sendinblue_woocommerce_uninstall()
     $api_manager->flush_option_keys(SENDINBLUE_WC_LOGS_REMOTE);
 }
 
+/**
+ * Uninstall entry point, for both uninstall.php and register_uninstall_hook().
+ *
+ * On multisite, WordPress runs the uninstall once, from Network Admin, in the
+ * main site's context. Each site keeps its own connection id, WooCommerce key
+ * and options, so cleaning up only the current site left every subsite's
+ * Brevo connection behind: no app_uninstalled was sent, and the stale
+ * integration stayed in Brevo (BEX-755). Run the per-site cleanup on every site.
+ *
+ * @return void
+ */
+function sendinblue_woocommerce_uninstall_all_sites()
+{
+    if (!is_multisite()) {
+        sendinblue_woocommerce_uninstall();
+
+        return;
+    }
+
+    $site_ids = get_sites(array('fields' => 'ids', 'number' => 0));
+    foreach ($site_ids as $site_id) {
+        switch_to_blog($site_id);
+        // The shared logger caches the enabled flag and the log directory,
+        // and both belong to one site: drop it so each site logs to its own.
+        LoggingManager::reset_instance();
+
+        try {
+            sendinblue_woocommerce_uninstall();
+        } catch (\Throwable $e) {
+            // One broken site must not stop the cleanup of the others.
+            error_log('Brevo uninstall failed for site ' . $site_id . ': ' . $e->getMessage());
+        } catch (\Exception $e) {
+            // PHP 5.6 has no \Throwable; this arm is dead on 7+.
+            error_log('Brevo uninstall failed for site ' . $site_id . ': ' . $e->getMessage());
+        }
+
+        restore_current_blog();
+    }
+
+    LoggingManager::reset_instance();
+}
+
 function sendinblue_woocommerce_update()
 {
     $update_manager = new UpdatePluginManagers();
@@ -297,7 +339,8 @@ add_action('init', 'sendinblue_woocommerce_init');
 add_action('update_to_sendinblue_new_plugin', 'sendinblue_woocommerce_update');
 register_activation_hook(SENDINBLUE_WC_ROOT_PATH . '/woocommerce-sendinblue.php', 'sendinblue_woocommerce_activate');
 register_deactivation_hook(SENDINBLUE_WC_ROOT_PATH . '/woocommerce-sendinblue.php', 'sendinblue_woocommerce_deactivate');
-register_uninstall_hook(SENDINBLUE_WC_ROOT_PATH . '/woocommerce-sendinblue.php', 'sendinblue_woocommerce_uninstall');
+// uninstall.php takes precedence; this hook is the fallback if a package ships without it.
+register_uninstall_hook(SENDINBLUE_WC_ROOT_PATH . '/woocommerce-sendinblue.php', 'sendinblue_woocommerce_uninstall_all_sites');
 
 add_action( 'admin_notices', function () {
     $screen = get_current_screen();
